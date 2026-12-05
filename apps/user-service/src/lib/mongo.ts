@@ -50,3 +50,16 @@ export function getDocumentsBucket(): mongoose.mongo.GridFSBucket {
     bucketName: 'therapist_documents',
   });
 }
+
+// GridFS bucket for therapist profile photos. Same pattern as documents
+// but separate bucket — photos are public (served without auth), documents
+// are private (require a signed token).
+export function getPhotosBucket(): mongoose.mongo.GridFSBucket {
+  const db = mongoose.connection.db;
+  if (!db) {
+    throw new Error('MongoDB not connected - call connectMongo() first');
+  }
+  return new mongoose.mongo.GridFSBucket(db, {
+    bucketName: 'therapist_photos',
+  });
+}

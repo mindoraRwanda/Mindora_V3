@@ -1,7 +1,4 @@
-import { writeFile, mkdir } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import multer from 'multer';
 import { prisma } from '../lib/prisma.js';
 import {
@@ -22,12 +19,8 @@ import {
 import { authenticatedRouteLimiter } from '../middleware/rate-limit.js';
 import { Prisma } from '../generated/prisma/index.js';
 import { callService, httpClient } from '@mindora/http-client';
-
-const userModuleDir = dirname(fileURLToPath(import.meta.url));
-const therapistPhotosDir = resolve(
-  userModuleDir,
-  '../../public/therapist-photos'
-);
+import { getPhotosBucket } from '../lib/mongo.js';
+import { config } from '../config.js';
 
 const photoUpload = multer({
   storage: multer.memoryStorage(),
@@ -699,8 +692,8 @@ userRouter.put(
   })
 );
 
-// Upload or replace a therapist's profile photo. Saves to the same static
-// directory served by express.static('/photos') in app.ts.
+// Upload or replace a therapist's profile photo. Stores in GridFS (survives
+// Railway redeploys) and saves the full public URL in the DB.
 userRouter.post(
   '/me/photo',
   authenticatedRouteLimiter,
@@ -725,11 +718,20 @@ userRouter.post(
           ? '.webp'
           : '.jpg';
     const filename = `${randomUUID()}${ext}`;
-    await mkdir(therapistPhotosDir, { recursive: true });
-    await writeFile(resolve(therapistPhotosDir, filename), req.file.buffer);
 
-    const photosBaseUrl = process.env.PHOTOS_BASE_URL ?? '/api/v1/users/photos';
-    const photoUrl = `${photosBaseUrl}/${filename}`;
+    // Store in GridFS
+    const bucket = getPhotosBucket();
+    await new Promise<void>((resolve, reject) => {
+      const uploadStream = bucket.openUploadStream(filename, {
+        contentType: req.file!.mimetype,
+      });
+      uploadStream.once('finish', () => resolve());
+      uploadStream.once('error', reject);
+      uploadStream.end(req.file!.buffer);
+    });
+
+    // Full public URL so the frontend can render it directly
+    const photoUrl = `${config.publicKongUrl}/api/v1/users/photos/${filename}`;
 
     const profile = await prisma.therapistProfile.update({
       where: { userId: authReq.user.userId },
@@ -737,6 +739,33 @@ userRouter.post(
     });
 
     res.status(200).json({ photoUrl: profile.photoUrl });
+  })
+);
+
+// Serve therapist profile photos from GridFS. Public (no auth) — an <img>
+// tag can't send an Authorization header. Mounted at the full gateway path
+// because Kong's user-photos route uses strip_path: false.
+userRouter.get(
+  '/api/v1/users/photos/:filename',
+  asyncHandler(async (req, res) => {
+    const filename = req.params.filename as string;
+    const bucket = getPhotosBucket();
+
+    const files = await bucket.find({ filename }).toArray();
+    if (files.length === 0) {
+      res.status(404).json({ message: 'Photo not found' });
+      return;
+    }
+
+    const file = files[0];
+    res.setHeader(
+      'Content-Type',
+      (file.contentType as string) ?? 'image/jpeg'
+    );
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+
+    const downloadStream = bucket.openDownloadStreamByName(filename);
+    downloadStream.pipe(res);
   })
 );
 
